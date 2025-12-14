@@ -35,19 +35,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         $stmt_ppn = $pdo->prepare("SELECT fn_hitung_ppn(?) as ppn");
         $stmt_ppn->execute([$subtotal]);
         $ppn = $stmt_ppn->fetchColumn();
-        $total = $subtotal + $ppn;
         
-        // Ambil atau buat margin default 0%
-        $stmt_margin = $pdo->prepare("SELECT idmargin_penjualan FROM margin_penjualan WHERE persen = 0 AND status = 1 LIMIT 1");
+        // Ambil margin aktif pertama yang lebih dari 0% (otomatis)
+        $stmt_margin = $pdo->prepare("SELECT idmargin_penjualan, persen FROM margin_penjualan WHERE status = 1 AND persen > 0 ORDER BY persen ASC LIMIT 1");
         $stmt_margin->execute();
-        $idmargin = $stmt_margin->fetchColumn();
+        $margin_data = $stmt_margin->fetch(PDO::FETCH_ASSOC);
         
-        // Jika belum ada margin 0%, buat baru
-        if (!$idmargin) {
-            $stmt_create = $pdo->prepare("INSERT INTO margin_penjualan (persen, status, iduser) VALUES (0, 1, ?)");
-            $stmt_create->execute([$iduser]);
-            $idmargin = $pdo->lastInsertId();
+        if (!$margin_data) {
+            throw new Exception("Tidak ada margin aktif! Silakan buat margin terlebih dahulu.");
         }
+        
+        $idmargin = $margin_data['idmargin_penjualan'];
+        $margin_persen = $margin_data['persen'];
+        
+        // Hitung margin dalam rupiah
+        $margin_nilai = $subtotal * ($margin_persen / 100);
+        
+        // Total = Subtotal + Margin + PPN
+        $total = $subtotal + $margin_nilai + $ppn;
         
         // Insert ke tabel penjualan dengan margin_penjualan
         $stmt = $pdo->prepare("INSERT INTO penjualan (iduser, idmargin_penjualan, subtotal_nilai, ppn, total_nilai, created_at) VALUES (?, ?, ?, ?, ?, NOW())");
@@ -86,7 +91,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         }
         
         $pdo->commit();
-        $success = "Transaksi penjualan berhasil disimpan! ID: #" . $idpenjualan;
+        
+        // Redirect untuk mencegah resubmit saat refresh (PRG Pattern)
+        header("Location: penjualan.php?success=1&id=" . $idpenjualan);
+        exit;
         
     } catch (Exception $e) {
         $pdo->rollBack();
@@ -110,12 +118,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         $stmt->execute([$id]);
         
         $pdo->commit();
-        $success = "Data penjualan berhasil dihapus dan stok dikembalikan!";
+        
+        // Redirect untuk mencegah resubmit saat refresh
+        header("Location: penjualan.php?deleted=1");
+        exit;
         
     } catch (PDOException $e) {
         $pdo->rollBack();
         $error = "Error: " . $e->getMessage();
     }
+}
+
+// Cek pesan dari redirect
+if (isset($_GET['success']) && $_GET['success'] == 1) {
+    $id = isset($_GET['id']) ? $_GET['id'] : '';
+    $success = "Transaksi penjualan berhasil disimpan! ID: #" . $id;
+}
+if (isset($_GET['deleted']) && $_GET['deleted'] == 1) {
+    $success = "Data penjualan berhasil dihapus dan stok dikembalikan!";
 }
 
 // Ambil data penjualan
@@ -159,11 +179,16 @@ try {
 // VIEW: v_margin_aktif (margin penjualan aktif saja)
 // =============================================
 
-// Ambil data margin aktif untuk dropdown
+// Ambil data margin aktif untuk digunakan otomatis
 $margins = [];
+$default_margin_persen = 0;
 try {
-    $stmt = $pdo->query("SELECT * FROM v_margin_aktif ORDER BY persen ASC");
-    $margins = $stmt->fetchAll();
+    // Ambil margin yang lebih dari 0% (bukan margin 0%)
+    $stmt = $pdo->query("SELECT * FROM v_margin_aktif WHERE persen > 0 ORDER BY persen ASC LIMIT 1");
+    $margin_data = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($margin_data) {
+        $default_margin_persen = $margin_data['persen']; // Margin pertama yang > 0%
+    }
 } catch (PDOException $e) {
     $error = "Error mengambil data margin: " . $e->getMessage();
 }
@@ -228,13 +253,14 @@ try {
         <div class="card shadow-sm">
             <div class="card-body">
                 <div class="table-responsive">
-                    <table class="table table-hover">
+                    <table class="table table-hover table-bordered">
                         <thead class="table-primary">
                             <tr>
                                 <th>ID</th>
                                 <th>Tanggal</th>
                                 <th>User</th>
                                 <th class="text-end">Subtotal</th>
+                                <th class="text-end">Margin</th>
                                 <th class="text-end">PPN (11%)</th>
                                 <th class="text-end">Total</th>
                                 <th class="text-center">Aksi</th>
@@ -248,6 +274,7 @@ try {
                                     <td><?= date('d/m/Y H:i', strtotime($p['created_at'])) ?></td>
                                     <td><?= htmlspecialchars($p['username'] ?? '-') ?></td>
                                     <td class="text-end">Rp <?= number_format($p['subtotal_nilai'], 0, ',', '.') ?></td>
+                                    <td class="text-end">Rp <?= number_format(($p['total_nilai'] - $p['subtotal_nilai'] - $p['ppn']), 0, ',', '.') ?></td>
                                     <td class="text-end">Rp <?= number_format($p['ppn'], 0, ',', '.') ?></td>
                                     <td class="text-end"><strong>Rp <?= number_format($p['total_nilai'], 0, ',', '.') ?></strong></td>
                                     <td class="text-center">
@@ -262,7 +289,7 @@ try {
                                 <?php endforeach; ?>
                             <?php else: ?>
                                 <tr>
-                                    <td colspan="7" class="text-center text-muted py-4">
+                                    <td colspan="8" class="text-center text-muted py-4">
                                         <i class="bi bi-inbox" style="font-size: 3rem;"></i>
                                         <p class="mt-2">Belum ada data penjualan</p>
                                     </td>
@@ -344,6 +371,10 @@ try {
                                                 <tr>
                                                     <td><strong>Subtotal:</strong></td>
                                                     <td class="text-end"><strong id="displaySubtotal">Rp 0</strong></td>
+                                                </tr>
+                                                <tr>
+                                                    <td><strong>Margin (0%):</strong></td>
+                                                    <td class="text-end"><strong id="displayMargin">Rp 0</strong></td>
                                                 </tr>
                                                 <tr>
                                                     <td><strong>PPN 11%:</strong></td>
@@ -489,13 +520,21 @@ try {
                 document.getElementById('btnSimpan').disabled = false;
                 document.getElementById('itemCount').textContent = items.length + ' item';
                 
-                // Update total
+                // Margin otomatis dari database
+                const marginPersen = <?= $default_margin_persen ?>;
+                const margin = subtotal * (marginPersen / 100);
+                
+                // Update total (Subtotal + Margin + PPN)
                 const ppn = subtotal * 0.11;
-                const total = subtotal + ppn;
+                const total = subtotal + margin + ppn;
                 
                 document.getElementById('displaySubtotal').textContent = 'Rp ' + formatNumber(subtotal);
+                document.getElementById('displayMargin').textContent = 'Rp ' + formatNumber(margin);
                 document.getElementById('displayPPN').textContent = 'Rp ' + formatNumber(ppn);
                 document.getElementById('displayTotal').textContent = 'Rp ' + formatNumber(total);
+                
+                // Update label margin dengan persentase
+                document.querySelector('#displayMargin').closest('tr').querySelector('td:first-child').innerHTML = '<strong>Margin (' + marginPersen + '%):</strong>';
             }
             
             // Update hidden input
